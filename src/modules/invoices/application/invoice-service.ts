@@ -43,6 +43,7 @@ import { TenantInFlightLimiter } from '../../../core/security/tenant-in-flight.j
 import { SequenceNumberCache, sequenceOwner } from '../../../core/fiscal/sequence-cache.js';
 import { loadConfig } from '../../../app/config.js';
 import { logger } from '../../../app/logger.js';
+import { addTiming, timed } from '../../../core/request-timing.js';
 
 export interface CustomerInlineInput {
   docType?: number | undefined; // 80=CUIT, 96=DNI, 99=Consumidor Final
@@ -317,6 +318,7 @@ export class InvoiceService {
 
     try {
       // 3. Validaciones fiscales y de comprobantes asociados ANTES de adquirir bloqueos
+      const validationStarted = performance.now();
       this.validateFiscalRules(input);
       await this.assertCustomerBelongsToTenant(tenantId, input.customerId);
       await this.assertProductsBelongToTenant(tenantId, input.items);
@@ -334,6 +336,7 @@ export class InvoiceService {
       if (input.associatedVouchers && input.associatedVouchers.length > 0) {
         await this.validateAssociatedVouchersExistence(identity, input, userRole);
       }
+      addTiming('db_validaciones', performance.now() - validationStarted);
 
       // 4. Armar conjunto único de claves de bloqueo (secuencia fiscal + comprobantes asociados)
       // Se adquieren todas bajo UNA SOLA conexión de PostgreSQL para no agotar el pool de bloqueos (N1).
@@ -352,10 +355,17 @@ export class InvoiceService {
       ];
 
       let result: FullInvoice;
+      // Espera en la cola del punto de venta: otras emisiones de la misma numeración van antes
+      const lockRequested = performance.now();
+      let lockAcquired = false;
       try {
         result = await withAdvisoryLocks(
           allLockKeys,
-          () => this.executeFiscalEmission(tenantId, input, userId, userRole),
+          () => {
+            lockAcquired = true;
+            addTiming('espera_lock_pto_venta', performance.now() - lockRequested);
+            return this.executeFiscalEmission(tenantId, input, userId, userRole);
+          },
           {
             timeoutMs: config.FISCAL_LOCK_TIMEOUT_MS,
             maxQueueSize: config.MAX_QUEUE_PER_SEQUENCE,
@@ -364,6 +374,8 @@ export class InvoiceService {
           }
         );
       } catch (err) {
+        // Cola llena o lock vencido: la espera también se informa (es el caso lento)
+        if (!lockAcquired) addTiming('espera_lock_pto_venta', performance.now() - lockRequested);
         if (input.idempotencyKey && !(err instanceof InfrastructureError && err.code === PENDING_RECONCILIATION_CODE)) {
           await IdempotencyService.release(tenantId, input.idempotencyKey).catch(() => {});
         }
@@ -445,7 +457,10 @@ export class InvoiceService {
     const seqKey = SequenceNumberCache.buildKey(sequenceOwner(identity), input.pointOfSaleNumber, input.voucherType);
 
     // F. Conciliar emisiones previas interrumpidas de esta secuencia.
-    const staleCount = await this.resolveStaleInSequence(identity, wsfeAuth, input.pointOfSaleNumber, input.voucherType, userId);
+    // Incluye las consultas a WSFE que haga (también figuran como wsfe_FECompConsultar)
+    const staleCount = await timed('conciliar_pendientes', () =>
+      this.resolveStaleInSequence(identity, wsfeAuth, input.pointOfSaleNumber, input.voucherType, userId)
+    );
     if (staleCount > 0) {
       SequenceNumberCache.invalidate(seqKey);
     }
@@ -501,6 +516,7 @@ export class InvoiceService {
     }
 
     // H. Crear el registro preliminar en base de datos con status PENDING
+    const draftStarted = performance.now();
     const draftInvoice = await this.invoiceRepo.createWithDetails(
       {
         tenantId,
@@ -556,6 +572,8 @@ export class InvoiceService {
         cuit: a.cuit
       }))
     );
+
+    addTiming('db_borrador', performance.now() - draftStarted);
 
     // I. Formatear fechas para ARCA (YYYYMMDD). Las fechas calendario se convierten sin pasar por zonas horarias.
     const now = new Date();
@@ -730,6 +748,7 @@ export class InvoiceService {
         codAut: Number(caeResponse.cae ?? 0)
       });
 
+      const authorizeStarted = performance.now();
       try {
         await this.invoiceRepo.update(tenantId, draftInvoice.id, {
           status: 'AUTHORIZED',
@@ -774,6 +793,7 @@ export class InvoiceService {
         entityType: 'invoice',
         entityId: draftInvoice.id
       });
+      addTiming('db_autorizar_y_auditar', performance.now() - authorizeStarted);
 
       // R8: una NC/ND sobre comprobantes de otro CUIT no tiene control de saldo local; queda trazada en auditoría
       const thirdParty = (input.associatedVouchers ?? []).filter(
@@ -1124,10 +1144,13 @@ export class InvoiceService {
       authTag: cert.privateKeyAuthTag
     });
 
-    const wsaaCreds = await WsaaClient.getTicket(identity.id, privateKeyPem, cert.certificate, {
-      environment: identity.environment as ArcaEnvironment,
-      service: 'wsfe'
-    });
+    // Incluye leer el ticket guardado; `wsaa_login` aparte si hubo que pedir uno nuevo a ARCA
+    const wsaaCreds = await timed('wsaa_ticket', () =>
+      WsaaClient.getTicket(identity.id, privateKeyPem, cert.certificate, {
+        environment: identity.environment as ArcaEnvironment,
+        service: 'wsfe'
+      })
+    );
 
     return {
       token: wsaaCreds.token,

@@ -8,6 +8,7 @@ import { FiscalError, InfrastructureError } from '../../../../core/errors/app-er
 import { logger } from '../../../../app/logger.js';
 import { withAdvisoryLock } from '../../../../core/security/advisory-lock.js';
 import { isArcaProductionAllowed } from '../../../../app/config.js';
+import { timed } from '../../../../core/request-timing.js';
 
 export interface WsaaCredentials {
   token: string;
@@ -186,6 +187,11 @@ export class WsaaClient {
   }
 
   private static async executeSoapRequest(url: string, body: string, timeoutMs: number): Promise<string> {
+    // Etapa `wsaa_login`: solo cuando el ticket no estaba en caché (vale ~12 h)
+    return timed('wsaa_login', () => WsaaClient.executeSoapRequestUntimed(url, body, timeoutMs));
+  }
+
+  private static async executeSoapRequestUntimed(url: string, body: string, timeoutMs: number): Promise<string> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
 

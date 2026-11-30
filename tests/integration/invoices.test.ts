@@ -248,6 +248,10 @@ describe('Facturación Electrónica y Comprobantes ARCA (Fase 5)', () => {
     expect(body.voucherNumber).toBe(101);
     expect(body.cae).toBe('74123456789012');
     expect(body.afipResult).toBe('A');
+    // Tiempos por etapa para quien llama (el POS los suma a su medición)
+    expect(res.headers['server-timing']).toMatch(
+      /db_validaciones;dur=[\d.]+.*espera_lock_pto_venta;dur=[\d.]+.*wsaa_ticket;dur=[\d.]+.*db_borrador;dur=[\d.]+.*total;dur=\d+$/
+    );
     expect(body.qrData).toContain('https://www.afip.gob.ar/fe/qr/?p=');
   });
 

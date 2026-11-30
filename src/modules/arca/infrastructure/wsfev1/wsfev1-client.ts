@@ -1,6 +1,7 @@
 import { XMLParser } from 'fast-xml-parser';
 import { FiscalError, InfrastructureError } from '../../../../core/errors/app-error.js';
 import { logger } from '../../../../app/logger.js';
+import { timed } from '../../../../core/request-timing.js';
 
 export interface WsfeAuth {
   token: string;
@@ -527,6 +528,17 @@ export class Wsfev1Client {
   }
 
   private static async executeSoap(url: string, soapAction: string, body: string, timeoutMs: number): Promise<string> {
+    // Etapa `wsfe_<método>` del pedido en curso (FECAESolicitar, FECompUltimoAutorizado, …)
+    const method = soapAction.split('/').pop() || 'soap';
+    return timed(`wsfe_${method}`, () => Wsfev1Client.executeSoapUntimed(url, soapAction, body, timeoutMs));
+  }
+
+  private static async executeSoapUntimed(
+    url: string,
+    soapAction: string,
+    body: string,
+    timeoutMs: number
+  ): Promise<string> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
