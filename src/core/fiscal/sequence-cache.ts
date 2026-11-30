@@ -27,6 +27,16 @@ export class SequenceNumberCache {
     this.cache.set(key, lastAuthorizedNumber);
   }
 
+  /**
+   * Guarda solo si no hay valor. Para la precarga al arrancar: si mientras tanto una emisión ya guardó un número
+   * (más nuevo), no lo pisa. Comprobar y guardar van juntos, sin await en el medio.
+   */
+  public static setIfAbsent(key: string, lastAuthorizedNumber: number): boolean {
+    if (this.cache.has(key)) return false;
+    this.cache.set(key, lastAuthorizedNumber);
+    return true;
+  }
+
   public static invalidate(key: string): void {
     this.cache.delete(key);
   }

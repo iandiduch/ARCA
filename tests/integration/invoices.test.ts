@@ -14,7 +14,10 @@ import { generateApiKey } from '../../src/core/security/api-key.js';
 import { EncryptionService } from '../../src/core/security/encryption.js';
 import { WsaaClient } from '../../src/modules/arca/infrastructure/wsaa/wsaa-client.js';
 import { Wsfev1Client } from '../../src/modules/arca/infrastructure/wsfev1/wsfev1-client.js';
+import { eq } from 'drizzle-orm';
 import { InfrastructureError } from '../../src/core/errors/app-error.js';
+import { InvoiceService } from '../../src/modules/invoices/application/invoice-service.js';
+import { SequenceNumberCache, sequenceOwner } from '../../src/core/fiscal/sequence-cache.js';
 
 describe('Facturación Electrónica y Comprobantes ARCA (Fase 5)', () => {
   let app: FastifyInstance;
@@ -382,5 +385,35 @@ describe('Facturación Electrónica y Comprobantes ARCA (Fase 5)', () => {
     });
     expect(listB.statusCode).toBe(200);
     expect(listB.json().data).toHaveLength(0);
+  });
+
+  it('8. PRECARGA: al arrancar trae de ARCA el último número de las secuencias usadas y no pisa uno ya guardado', async () => {
+    const db = getDatabase();
+    const [identity] = await db.select().from(fiscalIdentities).where(eq(fiscalIdentities.id, fiscalIdentityAId));
+    const key = SequenceNumberCache.buildKey(sequenceOwner(identity!), 1, 6);
+    SequenceNumberCache.clear();
+
+    vi.spyOn(WsaaClient, 'getTicket').mockResolvedValue({
+      token: 'tok',
+      sign: 'sig',
+      expirationTime: new Date(Date.now() + 3_600_000),
+      fromCache: true
+    });
+    const ultimo = vi.spyOn(Wsfev1Client, 'getUltimoComprobante').mockResolvedValue(250);
+
+    const service = new InvoiceService();
+    const first = await service.warmSequenceCache();
+    expect(first.failed).toBe(0);
+    expect(first.warmed).toBeGreaterThanOrEqual(1);
+    expect(SequenceNumberCache.get(key)).toBe(250);
+
+    // Una emisión ya guardó un número más nuevo: la precarga no lo toca ni vuelve a consultar
+    SequenceNumberCache.set(key, 251);
+    ultimo.mockClear();
+    const second = await service.warmSequenceCache();
+    expect(second.warmed).toBe(0);
+    expect(SequenceNumberCache.get(key)).toBe(251);
+    expect(ultimo).not.toHaveBeenCalledWith(expect.anything(), 1, 6, expect.anything());
+    SequenceNumberCache.clear();
   });
 });

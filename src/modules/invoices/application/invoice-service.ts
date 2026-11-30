@@ -1,4 +1,4 @@
-import { eq, and, lte, asc, inArray } from 'drizzle-orm';
+import { eq, and, lte, gte, asc, desc, max, inArray } from 'drizzle-orm';
 import { getDatabase } from '../../../infrastructure/database/connection.js';
 import { idempotencyKeys } from '../../../infrastructure/database/schema/idempotency-keys.js';
 import { invoices, type Invoice } from '../../../infrastructure/database/schema/invoices.js';
@@ -1500,6 +1500,52 @@ export class InvoiceService {
   ): Promise<void> {
     await this.validateAssociatedVouchersExistence(identity, input, userRole);
     await this.validateAssociatedVouchersBalance(identity, input, calcTotalAmount);
+  }
+
+  /**
+   * Precarga, al arrancar, el último número autorizado de las secuencias que se usaron en los últimos 30 días. Sin
+   * esto, la primera factura de cada secuencia después de un deploy pregunta a ARCA (FECompUltimoAutorizado, ~2 s
+   * medidos en producción) con el cajero esperando. Corre en segundo plano, de a una secuencia, y si algo falla solo
+   * lo registra: la emisión lo vuelve a consultar como siempre. No pisa un número que una emisión ya haya guardado.
+   */
+  public async warmSequenceCache(): Promise<{ warmed: number; failed: number }> {
+    const db = getDatabase();
+    const since = new Date(Date.now() - 30 * 24 * 60 * 60_000);
+    // Las 50 secuencias usadas más recientemente (con más, el resto se consulta en su primera emisión, como antes)
+    const sequences = await db
+      .select({
+        tenantId: invoices.tenantId,
+        fiscalIdentityId: invoices.fiscalIdentityId,
+        pointOfSaleNumber: invoices.pointOfSaleNumber,
+        voucherType: invoices.voucherType
+      })
+      .from(invoices)
+      .where(and(eq(invoices.status, 'AUTHORIZED'), gte(invoices.createdAt, since)))
+      .groupBy(invoices.tenantId, invoices.fiscalIdentityId, invoices.pointOfSaleNumber, invoices.voucherType)
+      .orderBy(desc(max(invoices.createdAt)))
+      .limit(50);
+
+    let warmed = 0;
+    let failed = 0;
+    for (const seq of sequences) {
+      try {
+        const { identity, cert } = await this.loadIdentityAndCertificate(seq.tenantId, seq.fiscalIdentityId);
+        const key = SequenceNumberCache.buildKey(sequenceOwner(identity), seq.pointOfSaleNumber, seq.voucherType);
+        if (SequenceNumberCache.get(key) !== undefined) continue;
+        const wsfeAuth = await this.getWsfeAuth(identity, cert);
+        const last = await Wsfev1Client.getUltimoComprobante(wsfeAuth, seq.pointOfSaleNumber, seq.voucherType, {
+          environment: identity.environment as ArcaEnvironment
+        });
+        if (SequenceNumberCache.setIfAbsent(key, last)) warmed++;
+      } catch (err) {
+        failed++;
+        logger.warn(
+          { err, fiscalIdentityId: seq.fiscalIdentityId, ptoVta: seq.pointOfSaleNumber, cbteTipo: seq.voucherType },
+          'No se pudo precargar el último comprobante de la secuencia'
+        );
+      }
+    }
+    return { warmed, failed };
   }
 
   /**

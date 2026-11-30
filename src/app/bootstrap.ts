@@ -48,6 +48,16 @@ async function bootstrap() {
     const reconcileTimer = setInterval(() => void reconcilePending(), 2 * 60 * 1000);
     reconcileTimer.unref();
 
+    // Precarga del último número por secuencia: la primera factura después de un deploy no espera a ARCA
+    const warmTimer = setTimeout(() => {
+      const started = Date.now();
+      void new InvoiceService()
+        .warmSequenceCache()
+        .then((res) => logger.info({ ...res, ms: Date.now() - started }, 'Secuencias fiscales precargadas'))
+        .catch((err: unknown) => logger.warn({ err }, 'Error al precargar las secuencias fiscales'));
+    }, 5_000);
+    warmTimer.unref();
+
     // Manejo de apagado elegante (graceful shutdown)
     let shuttingDown = false;
     const gracefulShutdown = async (reason: string, exitCode: number) => {
@@ -56,6 +66,7 @@ async function bootstrap() {
       logger.info(`${reason}. Cerrando conexiones con gracia...`);
       clearInterval(purgeTimer);
       clearInterval(reconcileTimer);
+      clearTimeout(warmTimer);
 
       // Si algo queda colgado (p. ej. una llamada a ARCA en curso), no bloquear el reinicio del contenedor
       const forceExit = setTimeout(() => {
