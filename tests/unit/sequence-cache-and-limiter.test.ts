@@ -67,3 +67,14 @@ describe('SequenceNumberCache & TenantInFlightLimiter', () => {
   });
 });
 
+
+describe('SequenceNumberCache.setIfAbsent', () => {
+  it('guarda si no hay valor y no pisa uno existente', () => {
+    SequenceNumberCache.clear();
+    const key = SequenceNumberCache.buildKey(sequenceOwner({ cuit: '20-11111111-2', environment: 'homologation' }), 3, 6);
+    expect(SequenceNumberCache.setIfAbsent(key, 10)).toBe(true);
+    expect(SequenceNumberCache.setIfAbsent(key, 9)).toBe(false);
+    expect(SequenceNumberCache.get(key)).toBe(10);
+    SequenceNumberCache.clear();
+  });
+});
