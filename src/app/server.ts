@@ -18,7 +18,8 @@ import { reportRoutes } from '../modules/reports/presentation/report-routes.js';
 import { taxpayerRoutes } from '../modules/taxpayers/presentation/taxpayer-routes.js';
 import { logger } from './logger.js';
 import { rateLimitKey } from '../core/security/rate-limit-key.js';
-import { openRequestContext, resumeRequestContext } from '../core/request-context.js';
+import { getContextOfRequest, openRequestContext, resumeRequestContext } from '../core/request-context.js';
+import { serverTimingHeader, timingsForLog } from '../core/request-timing.js';
 import { getContainer, type ServiceContainer } from './container.js';
 
 /**
@@ -110,6 +111,31 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
   });
   app.addHook('preValidation', (request, _reply, done) => {
     resumeRequestContext(request, done);
+  });
+
+  // Tiempos por etapa (WSAA, WSFE, base, locks) de los pedidos que los registran: header Server-Timing para quien
+  // llama (el POS los suma a su propia medición) y una línea `timing` en el log
+  app.addHook('onSend', async (request, reply, payload) => {
+    const timings = getContextOfRequest(request)?.timings;
+    if (timings && timings.length > 0) {
+      reply.header('Server-Timing', `${serverTimingHeader(timings)}, total;dur=${Math.round(reply.elapsedTime)}`);
+    }
+    return payload;
+  });
+  app.addHook('onResponse', async (request, reply) => {
+    const timings = getContextOfRequest(request)?.timings;
+    if (timings && timings.length > 0) {
+      request.log.info(
+        {
+          method: request.method,
+          url: request.routeOptions.url,
+          statusCode: reply.statusCode,
+          totalMs: Math.round(reply.elapsedTime),
+          timings: timingsForLog(timings)
+        },
+        'timing'
+      );
+    }
   });
 
   // M7: Rechazar bytes nulos (\u0000 / %00) en URL, queries y body que Postgres rechaza con 22021

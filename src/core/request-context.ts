@@ -9,6 +9,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 export interface RequestContext {
   ip?: string | undefined;
   apiKeyId?: string | undefined;
+  /** Tiempos por etapa del pedido (src/core/request-timing.ts) */
+  timings?: { name: string; ms: number; count: number }[];
 }
 
 const storage = new AsyncLocalStorage<RequestContext>();
@@ -27,4 +29,9 @@ export function resumeRequestContext(request: object, done: () => void): void {
 
 export function getRequestContext(): RequestContext | undefined {
   return storage.getStore();
+}
+
+/** El contexto de un pedido desde un hook que no corre dentro de él (onSend, onResponse). */
+export function getContextOfRequest(request: object): RequestContext | undefined {
+  return byRequest.get(request);
 }
