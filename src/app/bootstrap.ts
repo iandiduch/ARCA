@@ -58,6 +58,25 @@ async function bootstrap() {
     }, 5_000);
     warmTimer.unref();
 
+    // Ticket WSAA: se renueva apenas ARCA lo permite (al vencer), así ningún comprobante espera el login
+    // Una pasada a la vez: con ARCA lento una puede durar más que el intervalo
+    let wsaaRunning = false;
+    const refreshWsaa = () => {
+      if (wsaaRunning) return;
+      wsaaRunning = true;
+      new InvoiceService()
+        .refreshExpiringWsaaTickets()
+        .then((res) => {
+          if (res.renewed > 0 || res.failed > 0) logger.info(res, 'Tickets WSAA renovados en segundo plano');
+        })
+        .catch((err: unknown) => logger.warn({ err }, 'Error al renovar los tickets WSAA en segundo plano'))
+        .finally(() => {
+          wsaaRunning = false;
+        });
+    };
+    const wsaaTimer = setInterval(refreshWsaa, 60 * 1000);
+    wsaaTimer.unref();
+
     // Manejo de apagado elegante (graceful shutdown)
     let shuttingDown = false;
     const gracefulShutdown = async (reason: string, exitCode: number) => {
@@ -67,6 +86,7 @@ async function bootstrap() {
       clearInterval(purgeTimer);
       clearInterval(reconcileTimer);
       clearTimeout(warmTimer);
+      clearInterval(wsaaTimer);
 
       // Si algo queda colgado (p. ej. una llamada a ARCA en curso), no bloquear el reinicio del contenedor
       const forceExit = setTimeout(() => {

@@ -25,12 +25,18 @@ export interface WsaaClientOptions {
 
 // Margen de seguridad: reutilizar el TA sólo si le quedan al menos 15 minutos de vida
 const SAFETY_MARGIN_MS = 15 * 60 * 1000;
+// WSAA no entrega un TA nuevo mientras el anterior siga vigente (alreadyAuthenticated). Después de esa respuesta no
+// se reintenta el login durante este tiempo: antes, en los últimos 15 min de cada TA, cada comprobante pagaba un
+// login fallido (~1,4 s). El refresco periódico (refreshExpiringWsaaTickets) sigue intentando a este ritmo.
+const ALREADY_AUTH_BACKOFF_MS = 60 * 1000;
 
 /** WSAA rechaza el login porque ya emitió un TA vigente para ese certificado y servicio */
 export class WsaaAlreadyAuthenticatedError extends FiscalError {}
 
 export class WsaaClient {
   private static readonly inflightRenewals = new Map<string, Promise<WsaaCredentials>>();
+  /** cacheKey → hasta cuándo no reintentar el login porque WSAA informó un TA vigente */
+  private static readonly alreadyAuthUntil = new Map<string, number>();
   private static readonly ENDPOINTS = {
     homologation: 'https://wsaahomo.afip.gov.ar/ws/services/LoginCms',
     production: 'https://wsaa.afip.gov.ar/ws/services/LoginCms'
@@ -62,6 +68,10 @@ export class WsaaClient {
     if (cached && cached.expirationTime.getTime() > Date.now() + SAFETY_MARGIN_MS) {
       return { ...cached, fromCache: true };
     }
+    // Dentro del margen, pero WSAA acaba de decir que el TA sigue vigente: usarlo sin volver a pedir login
+    if (cached && cached.expirationTime.getTime() > Date.now() && (this.alreadyAuthUntil.get(cacheKey) ?? 0) > Date.now()) {
+      return { ...cached, fromCache: true };
+    }
 
     // 2. Una sola renovación a la vez por identidad/servicio/entorno: en el proceso (single-flight)
     // y entre réplicas (bloqueo consultivo). WSAA rechaza un segundo login mientras el TA vigente no venza.
@@ -79,10 +89,13 @@ export class WsaaClient {
         }
 
         try {
-          return await this.requestNewTicket(fiscalIdentityId, privateKeyPem, certificatePem, service, environment, options);
+          const ticket = await this.requestNewTicket(fiscalIdentityId, privateKeyPem, certificatePem, service, environment, options);
+          this.alreadyAuthUntil.delete(cacheKey);
+          return ticket;
         } catch (err) {
           // WSAA todavía considera vigente el TA anterior: si lo tenemos y no venció, seguir usándolo
           if (err instanceof WsaaAlreadyAuthenticatedError && fresh && fresh.expirationTime.getTime() > Date.now()) {
+            this.alreadyAuthUntil.set(cacheKey, Date.now() + ALREADY_AUTH_BACKOFF_MS);
             logger.warn({ fiscalIdentityId, service, environment }, 'WSAA informa un TA vigente; se reutiliza el ticket en caché');
             return { ...fresh, fromCache: true };
           }
@@ -101,6 +114,11 @@ export class WsaaClient {
     } finally {
       this.inflightRenewals.delete(cacheKey);
     }
+  }
+
+  /** Solo para tests */
+  public static resetAlreadyAuthBackoff(): void {
+    this.alreadyAuthUntil.clear();
   }
 
   private static async findCachedTicket(
