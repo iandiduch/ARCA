@@ -1,7 +1,10 @@
-import { eq, and, lte, gte, asc, desc, max, inArray } from 'drizzle-orm';
+import { eq, and, gt, lt, lte, gte, asc, desc, max, inArray } from 'drizzle-orm';
 import { getDatabase } from '../../../infrastructure/database/connection.js';
 import { idempotencyKeys } from '../../../infrastructure/database/schema/idempotency-keys.js';
 import { invoices, type Invoice } from '../../../infrastructure/database/schema/invoices.js';
+import { wsaaAccessTickets } from '../../../infrastructure/database/schema/wsaa-access-tickets.js';
+import { fiscalIdentities } from '../../../infrastructure/database/schema/fiscal-identities.js';
+import { tenants } from '../../../infrastructure/database/schema/tenants.js';
 import { InvoiceRepository, type FullInvoice, type InvoiceListFilters } from '../infrastructure/invoice-repository.js';
 import { FiscalIdentityRepository } from '../../fiscal-identities/infrastructure/fiscal-identity-repository.js';
 import { CustomerRepository } from '../../customers/infrastructure/customer-repository.js';
@@ -41,7 +44,7 @@ import {
 import { LockTimeoutError, withAdvisoryLocks } from '../../../core/security/advisory-lock.js';
 import { TenantInFlightLimiter } from '../../../core/security/tenant-in-flight.js';
 import { SequenceNumberCache, sequenceOwner } from '../../../core/fiscal/sequence-cache.js';
-import { loadConfig } from '../../../app/config.js';
+import { isArcaProductionAllowed, loadConfig } from '../../../app/config.js';
 import { logger } from '../../../app/logger.js';
 import { addTiming, timed } from '../../../core/request-timing.js';
 
@@ -102,6 +105,14 @@ const RECEPTOR_IVA_CONDITIONS = [1, 4, 5, 6, 7, 8, 9, 10, 13, 15, 16];
 const RECEPTOR_IVA_CONDITIONS_A = [1, 6, 13, 16];
 
 type ArcaEnvironment = 'homologation' | 'production';
+
+/** Clave de ticket WSAA → hasta cuándo no reintentar el refresco en segundo plano después de un fallo */
+const wsaaRefreshFailedUntil = new Map<string, number>();
+
+/** Solo para tests */
+export function resetWsaaRefreshBackoff(): void {
+  wsaaRefreshFailedUntil.clear();
+}
 
 export class InvoiceService {
   private invoiceRepo = new InvoiceRepository();
@@ -1546,6 +1557,70 @@ export class InvoiceService {
       }
     }
     return { warmed, failed };
+  }
+
+  /**
+   * Renueva los tickets WSAA que vencen (o ya vencieron) para que ningún comprobante espere el login a ARCA (~3 s
+   * medidos en producción, el primero de la mañana). WSAA no entrega un TA nuevo mientras el anterior siga vigente,
+   * así que no se puede renovar antes: corre cada minuto y toma los que vencen dentro del próximo minuto (antes
+   * sería un login rechazado). Solo recorre tickets que ya existen y vencidos hace menos de 24 h: uno sin uso o que
+   * falla hace un día queda para el camino normal de la emisión. Un fallo espera 15 min antes de reintentar.
+   */
+  public async refreshExpiringWsaaTickets(): Promise<{ renewed: number; failed: number }> {
+    const db = getDatabase();
+    const rows = await db
+      .select({
+        tenantId: fiscalIdentities.tenantId,
+        fiscalIdentityId: wsaaAccessTickets.fiscalIdentityId,
+        service: wsaaAccessTickets.service,
+        environment: wsaaAccessTickets.environment
+      })
+      .from(wsaaAccessTickets)
+      .innerJoin(fiscalIdentities, eq(fiscalIdentities.id, wsaaAccessTickets.fiscalIdentityId))
+      .innerJoin(tenants, eq(tenants.id, fiscalIdentities.tenantId))
+      .where(
+        and(
+          lt(wsaaAccessTickets.expirationTime, new Date(Date.now() + 60_000)),
+          gt(wsaaAccessTickets.expirationTime, new Date(Date.now() - 24 * 3600_000)),
+          eq(fiscalIdentities.status, 'CONNECTED'),
+          eq(tenants.active, true)
+        )
+      );
+
+    let renewed = 0;
+    let failed = 0;
+    for (const row of rows) {
+      const key = `${row.fiscalIdentityId}:${row.service}:${row.environment}`;
+      if ((wsaaRefreshFailedUntil.get(key) ?? 0) > Date.now()) continue;
+      // Una instalación no habilitada para producción nunca pide credenciales de producción (getTicket lo rechaza)
+      if (row.environment === 'production' && !isArcaProductionAllowed()) continue;
+      try {
+        const { identity, cert } = await this.loadIdentityAndCertificate(row.tenantId, row.fiscalIdentityId);
+        if (identity.environment !== row.environment) continue;
+        if (cert.validTo && cert.validTo.getTime() <= Date.now()) continue;
+        const privateKeyPem = EncryptionService.decrypt({
+          ciphertext: cert.encryptedPrivateKey,
+          iv: cert.privateKeyIv,
+          authTag: cert.privateKeyAuthTag
+        });
+        const ticket = await WsaaClient.getTicket(identity.id, privateKeyPem, cert.certificate, {
+          environment: identity.environment as ArcaEnvironment,
+          service: row.service
+        });
+        if (!ticket.fromCache) {
+          renewed++;
+          wsaaRefreshFailedUntil.delete(key);
+        }
+      } catch (err) {
+        failed++;
+        wsaaRefreshFailedUntil.set(key, Date.now() + 15 * 60_000);
+        logger.warn(
+          { err, fiscalIdentityId: row.fiscalIdentityId, service: row.service, environment: row.environment },
+          'No se pudo renovar el ticket WSAA en segundo plano; se reintenta en 15 min'
+        );
+      }
+    }
+    return { renewed, failed };
   }
 
   /**
